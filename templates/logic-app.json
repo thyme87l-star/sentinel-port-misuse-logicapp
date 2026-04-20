@@ -1,0 +1,341 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "logicAppName": {
+      "type": "string",
+      "defaultValue": "LA-PortMisuse-DeepDive",
+      "metadata": { "description": "Name of the Logic App" }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]"
+    },
+    "workspaceId": {
+      "type": "string",
+      "metadata": { "description": "Log Analytics Workspace Customer ID (GUID). Found in workspace properties." }
+    },
+    "workspaceResourceId": {
+      "type": "string",
+      "metadata": { "description": "Full ARM resource ID of the Log Analytics workspace (e.g. /subscriptions/.../workspaces/...)" }
+    },
+    "subscriptionId": {
+      "type": "string",
+      "defaultValue": "[subscription().subscriptionId]"
+    },
+    "resourceGroupName": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().name]"
+    }
+  },
+  "variables": {
+    "sentinelConnectionName": "[concat('azuresentinel-', parameters('logicAppName'))]",
+    "sentinelConnectionId": "[concat('/subscriptions/', parameters('subscriptionId'), '/resourceGroups/', parameters('resourceGroupName'), '/providers/Microsoft.Web/connections/', variables('sentinelConnectionName'))]",
+    "sentinelConnectionApiId": "[concat('/subscriptions/', parameters('subscriptionId'), '/providers/Microsoft.Web/locations/', parameters('location'), '/managedApis/azuresentinel')]",
+    "laApiBaseUri": "[concat('https://api.loganalytics.io/v1/workspaces/', parameters('workspaceId'), '/query')]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Web/connections",
+      "apiVersion": "2016-06-01",
+      "name": "[variables('sentinelConnectionName')]",
+      "location": "[parameters('location')]",
+      "kind": "V1",
+      "properties": {
+        "displayName": "Sentinel-ManagedIdentity",
+        "parameterValueType": "Alternative",
+        "api": {
+          "id": "[variables('sentinelConnectionApiId')]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Logic/workflows",
+      "apiVersion": "2019-05-01",
+      "name": "[parameters('logicAppName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Web/connections', variables('sentinelConnectionName'))]"
+      ],
+      "identity": { "type": "SystemAssigned" },
+      "properties": {
+        "state": "Enabled",
+        "definition": {
+          "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "$connections": { "defaultValue": {}, "type": "Object" },
+            "WorkspaceId": { "defaultValue": "", "type": "String" },
+            "WorkspaceResourceId": { "defaultValue": "", "type": "String" }
+          },
+          "triggers": {
+            "Microsoft_Sentinel_incident": {
+              "type": "ApiConnectionWebhook",
+              "inputs": {
+                "host": { "connection": { "name": "@parameters('$connections')['azuresentinel']['connectionId']" } },
+                "body": { "callback_url": "@{listCallbackUrl()}" },
+                "path": "/incident-creation"
+              }
+            }
+          },
+          "actions": {
+            "Initialize_TargetPort": {
+              "type": "InitializeVariable",
+              "runAfter": {},
+              "inputs": { "variables": [{ "name": "TargetPort", "type": "string", "value": "0" }] }
+            },
+            "Initialize_TargetProtocol": {
+              "type": "InitializeVariable",
+              "runAfter": {},
+              "inputs": { "variables": [{ "name": "TargetProtocol", "type": "string", "value": "TCP" }] }
+            },
+            "Initialize_LookbackHours": {
+              "type": "InitializeVariable",
+              "runAfter": {},
+              "inputs": { "variables": [{ "name": "LookbackHours", "type": "integer", "value": 24 }] }
+            },
+            "Check_if_PortMisuse_Alert": {
+              "type": "If",
+              "runAfter": {
+                "Initialize_TargetPort": ["Succeeded"],
+                "Initialize_TargetProtocol": ["Succeeded"],
+                "Initialize_LookbackHours": ["Succeeded"]
+              },
+              "expression": {
+                "or": [
+                  { "contains": ["@toLower(triggerBody()?['object']?['properties']?['title'])", "port misuse"] },
+                  { "contains": ["@toLower(triggerBody()?['object']?['properties']?['title'])", "detect port misuse"] },
+                  { "contains": ["@toLower(triggerBody()?['object']?['properties']?['title'])", "anomaly based detection"] }
+                ]
+              },
+              "actions": {
+                "Parse_Custom_Details": {
+                  "type": "ParseJson",
+                  "runAfter": {},
+                  "inputs": {
+                    "content": "@json(coalesce(first(triggerBody()?['object']?['properties']?['alerts'])?['properties']?['additionalData']?['Custom Details'], '{}'))",
+                    "schema": {
+                      "type": "object",
+                      "properties": {
+                        "DstPortNumber": { "type": "array", "items": { "type": "string" } },
+                        "NetworkProtocols": { "type": "array", "items": { "type": "string" } },
+                        "Total": { "type": "array", "items": { "type": "string" } },
+                        "baseline": { "type": "array", "items": { "type": "string" } },
+                        "score": { "type": "array", "items": { "type": "string" } },
+                        "DeviationRatio": { "type": "array", "items": { "type": "string" } }
+                      }
+                    }
+                  }
+                },
+                "Set_TargetPort": {
+                  "type": "SetVariable",
+                  "runAfter": { "Parse_Custom_Details": ["Succeeded"] },
+                  "inputs": { "name": "TargetPort", "value": "@{first(coalesce(body('Parse_Custom_Details')?['DstPortNumber'], createArray('0')))}" }
+                },
+                "Set_TargetProtocol": {
+                  "type": "SetVariable",
+                  "runAfter": { "Parse_Custom_Details": ["Succeeded"] },
+                  "inputs": { "name": "TargetProtocol", "value": "@{first(coalesce(body('Parse_Custom_Details')?['NetworkProtocols'], createArray('TCP')))}" }
+                },
+                "Query_1_Traffic_Overview": {
+                  "type": "Http",
+                  "runAfter": { "Set_TargetPort": ["Succeeded"], "Set_TargetProtocol": ["Succeeded"] },
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "[variables('laApiBaseUri')]",
+                    "headers": { "Content-Type": "application/json" },
+                    "authentication": { "type": "ManagedServiceIdentity", "audience": "https://api.loganalytics.io" },
+                    "body": {
+                      "query": "let TargetPort = @{variables('TargetPort')}; let TargetProtocol = '@{variables('TargetProtocol')}'; let LookbackHours = @{variables('LookbackHours')}; _Im_NetworkSession | where TimeGenerated > ago(LookbackHours * 1h) | where DstPortNumber == TargetPort | where NetworkProtocol == TargetProtocol | summarize Total=count(), Allow=countif(DvcAction=='Allow'), Deny=countif(DvcAction in('Deny','Drop')), Inb=countif(NetworkDirection=='Inbound'), Out=countif(NetworkDirection=='Outbound'), Apps=dcount(DstAppName), SrcIPs=dcount(SrcIpAddr), DstIPs=dcount(DstIpAddr) | extend AllowPct=iff(Total>0,round(todouble(Allow)/Total*100,1),0.0), DenyPct=iff(Total>0,round(todouble(Deny)/Total*100,1),0.0) | project HTML=iff(Total>0, strcat('<table border=\"1\" cellpadding=\"6\" cellspacing=\"0\"><tr><th>Metric</th><th>Value</th><th>Assessment</th></tr>','<tr><td>Total Sessions</td><td><b>',Total,'</b></td><td>',iff(Total>10000,'<b>[HIGH VOLUME]</b>',iff(Total>1000,'Moderate','Normal')),'</td></tr>','<tr><td>Allow / Deny</td><td>',Allow,' (',AllowPct,'%) / ',Deny,' (',DenyPct,'%)</td><td>',iff(DenyPct>30,'<b>[HIGH DENY]</b>',iff(DenyPct>10,'[ELEVATED]','Normal')),'</td></tr>','<tr><td>Direction</td><td>In: ',Inb,' / Out: ',Out,'</td><td>',iff(todouble(Inb)>todouble(Out)*3.0,'<b>[INBOUND HEAVY]</b>','Balanced'),'</td></tr>','<tr><td>Source IPs</td><td>',SrcIPs,'</td><td>',iff(SrcIPs>50,'<b>[MANY SOURCES]</b>','Normal'),'</td></tr>','<tr><td>Destination IPs</td><td>',DstIPs,'</td><td>',iff(DstIPs>20,'<b>[WIDE SPREAD]</b>','Normal'),'</td></tr>','<tr><td>Applications</td><td>',Apps,'</td><td>-</td></tr>','</table>'), '<p><i>No traffic data found for this port/protocol in the lookback period.</i></p>'), RiskLevel=iff(Total>10000 or DenyPct>30,'HIGH',iff(Total>1000 or DenyPct>10,'MEDIUM','LOW'))"
+                    }
+                  }
+                },
+                "Query_2_User_Identification": {
+                  "type": "Http",
+                  "runAfter": { "Set_TargetPort": ["Succeeded"], "Set_TargetProtocol": ["Succeeded"] },
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "[variables('laApiBaseUri')]",
+                    "headers": { "Content-Type": "application/json" },
+                    "authentication": { "type": "ManagedServiceIdentity", "audience": "https://api.loganalytics.io" },
+                    "body": {
+                      "query": "let TargetPort = @{variables('TargetPort')}; let TargetProtocol = '@{variables('TargetProtocol')}'; let LookbackHours = @{variables('LookbackHours')}; let data = _Im_NetworkSession | where TimeGenerated > ago(LookbackHours * 1h) | where DstPortNumber == TargetPort | where NetworkProtocol == TargetProtocol | where isnotempty(SrcUsername) | summarize SessionCount=count(), DistinctDstIPs=dcount(DstIpAddr), FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated) by SrcUsername | sort by SessionCount desc | take 10; data | serialize | extend _n=row_number() | extend _r=strcat('<tr><td>',_n,'</td><td>',SrcUsername,'</td><td>',SessionCount,'</td><td>',DistinctDstIPs,'</td><td>',format_datetime(FirstSeen,'MM/dd HH:mm'),'</td><td>',format_datetime(LastSeen,'MM/dd HH:mm'),'</td></tr>') | summarize _b=strcat_array(make_list(_r),'') | project HTML=iff(isempty(_b),'<p><i>No user sessions found</i></p>',strcat('<table border=\"1\" cellpadding=\"4\" cellspacing=\"0\"><tr><th>#</th><th>User</th><th>Sessions</th><th>Dst IPs</th><th>First Seen</th><th>Last Seen</th></tr>',_b,'</table>')), RiskLevel='INFO'"
+                    }
+                  }
+                },
+                "Query_3_Device_Identification": {
+                  "type": "Http",
+                  "runAfter": { "Set_TargetPort": ["Succeeded"], "Set_TargetProtocol": ["Succeeded"] },
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "[variables('laApiBaseUri')]",
+                    "headers": { "Content-Type": "application/json" },
+                    "authentication": { "type": "ManagedServiceIdentity", "audience": "https://api.loganalytics.io" },
+                    "body": {
+                      "query": "let TargetPort = @{variables('TargetPort')}; let TargetProtocol = '@{variables('TargetProtocol')}'; let LookbackHours = @{variables('LookbackHours')}; let data = _Im_NetworkSession | where TimeGenerated > ago(LookbackHours * 1h) | where DstPortNumber == TargetPort | where NetworkProtocol == TargetProtocol | summarize SessionCount=count(), DistinctDstIPs=dcount(DstIpAddr), DistinctUsers=dcount(SrcUsername), FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated) by SrcHostname, SrcIpAddr | sort by SessionCount desc | take 10; data | serialize | extend _n=row_number() | extend _r=strcat('<tr><td>',_n,'</td><td>',SrcHostname,'</td><td>',SrcIpAddr,'</td><td>',SessionCount,'</td><td>',DistinctDstIPs,'</td><td>',DistinctUsers,'</td><td>',format_datetime(FirstSeen,'MM/dd HH:mm'),'</td><td>',format_datetime(LastSeen,'MM/dd HH:mm'),'</td></tr>') | summarize _b=strcat_array(make_list(_r),'') | project HTML=iff(isempty(_b),'<p><i>No device data found</i></p>',strcat('<table border=\"1\" cellpadding=\"4\" cellspacing=\"0\"><tr><th>#</th><th>Hostname</th><th>IP</th><th>Sessions</th><th>Dst IPs</th><th>Users</th><th>First Seen</th><th>Last Seen</th></tr>',_b,'</table>')), RiskLevel='INFO'"
+                    }
+                  }
+                },
+                "Query_4_Trend_Analysis": {
+                  "type": "Http",
+                  "runAfter": { "Set_TargetPort": ["Succeeded"], "Set_TargetProtocol": ["Succeeded"] },
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "[variables('laApiBaseUri')]",
+                    "headers": { "Content-Type": "application/json" },
+                    "authentication": { "type": "ManagedServiceIdentity", "audience": "https://api.loganalytics.io" },
+                    "body": {
+                      "query": "let TargetPort = @{variables('TargetPort')}; let TargetProtocol = '@{variables('TargetProtocol')}'; let lookback = 14d; let data = _Im_NetworkSession | where TimeGenerated > ago(lookback) | where DstPortNumber == TargetPort | where NetworkProtocol == TargetProtocol | summarize DailyCount=count() by bin(TimeGenerated, 1d) | order by TimeGenerated asc; let avg_c=toscalar(data | summarize avg(DailyCount)); data | serialize | extend _n=row_number() | extend _flag=iff(DailyCount > avg_c*3,' bgcolor=\"#FFCCCC\"','') | extend _assess=iff(DailyCount > avg_c*3,'<b>[ANOMALY]</b>',iff(DailyCount > avg_c*2,'[ELEVATED]','Normal')) | extend _r=strcat('<tr',_flag,'><td>',_n,'</td><td>',format_datetime(TimeGenerated,'MM/dd (ddd)'),'</td><td>',DailyCount,'</td><td>',_assess,'</td></tr>') | summarize _b=strcat_array(make_list(_r),'') | project HTML=iff(isempty(_b),'<p><i>No trend data available</i></p>',strcat('<table border=\"1\" cellpadding=\"4\" cellspacing=\"0\"><tr><th>#</th><th>Date</th><th>Sessions</th><th>Assessment</th></tr>',_b,'</table>')), RiskLevel=iff(toscalar(data | where DailyCount > avg_c*3 | count)>0,'HIGH','LOW')"
+                    }
+                  }
+                },
+                "Query_5_Related_Alerts": {
+                  "type": "Http",
+                  "runAfter": { "Set_TargetPort": ["Succeeded"], "Set_TargetProtocol": ["Succeeded"] },
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "[variables('laApiBaseUri')]",
+                    "headers": { "Content-Type": "application/json" },
+                    "authentication": { "type": "ManagedServiceIdentity", "audience": "https://api.loganalytics.io" },
+                    "body": {
+                      "query": "let TargetPort = @{variables('TargetPort')}; let TargetProtocol = '@{variables('TargetProtocol')}'; let LookbackHours = @{variables('LookbackHours')}; let AnomalyHosts = _Im_NetworkSession | where TimeGenerated > ago(LookbackHours * 1h) | where DstPortNumber == TargetPort and NetworkProtocol == TargetProtocol | distinct SrcHostname; let AnomalyUsers = _Im_NetworkSession | where TimeGenerated > ago(LookbackHours * 1h) | where DstPortNumber == TargetPort and NetworkProtocol == TargetProtocol | where isnotempty(SrcUsername) | distinct SrcUsername; let data = SecurityAlert | where TimeGenerated > ago(7d) | extend Entities_parsed=parse_json(Entities) | mv-expand Entity=Entities_parsed | where Entity.Type == 'host' or Entity.Type == 'account' | extend EntityName=tostring(coalesce(Entity.HostName,Entity.Name,Entity.AccountName)) | where EntityName in (AnomalyHosts) or EntityName in (AnomalyUsers) | summarize AlertCount=count(), AlertNames=make_set(AlertName,10) by EntityName, AlertSeverity | sort by AlertCount desc; let has_high=toscalar(data | where AlertSeverity=='High' | count)>0; data | serialize | extend _n=row_number() | extend _sev_bg=case(AlertSeverity=='High',' bgcolor=\"#FFCCCC\"',AlertSeverity=='Medium',' bgcolor=\"#FFFFCC\"','') | extend _r=strcat('<tr',_sev_bg,'><td>',_n,'</td><td>',EntityName,'</td><td><b>',AlertSeverity,'</b></td><td>',AlertCount,'</td><td>',strcat_array(AlertNames,', '),'</td></tr>') | summarize _b=strcat_array(make_list(_r),'') | project HTML=iff(isempty(_b),'<p><i>No related alerts found - this is a positive indicator</i></p>',strcat('<table border=\"1\" cellpadding=\"4\" cellspacing=\"0\"><tr><th>#</th><th>Entity</th><th>Severity</th><th>Count</th><th>Alert Names</th></tr>',_b,'</table>')), RiskLevel=iff(has_high,'HIGH',iff(toscalar(data | count)>0,'MEDIUM','NONE'))"
+                    }
+                  }
+                },
+                "Query_6_TI_Match": {
+                  "type": "Http",
+                  "runAfter": { "Set_TargetPort": ["Succeeded"], "Set_TargetProtocol": ["Succeeded"] },
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "[variables('laApiBaseUri')]",
+                    "headers": { "Content-Type": "application/json" },
+                    "authentication": { "type": "ManagedServiceIdentity", "audience": "https://api.loganalytics.io" },
+                    "body": {
+                      "query": "let TargetPort = @{variables('TargetPort')}; let TargetProtocol = '@{variables('TargetProtocol')}'; let LookbackHours = @{variables('LookbackHours')}; let TargetDstIPs = _Im_NetworkSession | where TimeGenerated > ago(LookbackHours * 1h) | where DstPortNumber == TargetPort and NetworkProtocol == TargetProtocol | distinct DstIpAddr; let data = ThreatIntelligenceIndicator | where TimeGenerated > ago(90d) | where isnotempty(NetworkIP) or isnotempty(NetworkSourceIP) or isnotempty(NetworkDestinationIP) | extend TI_IP=coalesce(NetworkIP,NetworkSourceIP,NetworkDestinationIP) | where TI_IP in (TargetDstIPs) | summarize TIMatchCount=count(), ThreatTypes=make_set(ThreatType,10) by TI_IP, ConfidenceScore | sort by ConfidenceScore desc; let cnt=toscalar(data | count); data | serialize | extend _n=row_number() | extend _r=strcat('<tr bgcolor=\"#FFEEEE\"><td>',_n,'</td><td><b>',TI_IP,'</b></td><td>',ConfidenceScore,'</td><td>',TIMatchCount,'</td><td>',strcat_array(ThreatTypes,', '),'</td></tr>') | summarize _b=strcat_array(make_list(_r),'') | project HTML=iff(cnt>0,strcat('<p><b>[WARNING] Threat Intelligence matches detected!</b></p><table border=\"1\" cellpadding=\"4\" cellspacing=\"0\"><tr><th>#</th><th>IP Address</th><th>Confidence</th><th>Match Count</th><th>Threat Types</th></tr>',_b,'</table>'),'<p style=\"color:green\"><b>[OK]</b> No Threat Intelligence matches found</p>'), RiskLevel=iff(cnt>0,'HIGH','NONE')"
+                    }
+                  }
+                },
+                "Query_7_GeoIP": {
+                  "type": "Http",
+                  "runAfter": { "Set_TargetPort": ["Succeeded"], "Set_TargetProtocol": ["Succeeded"] },
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "[variables('laApiBaseUri')]",
+                    "headers": { "Content-Type": "application/json" },
+                    "authentication": { "type": "ManagedServiceIdentity", "audience": "https://api.loganalytics.io" },
+                    "body": {
+                      "query": "let TargetPort = @{variables('TargetPort')}; let TargetProtocol = '@{variables('TargetProtocol')}'; let LookbackHours = @{variables('LookbackHours')}; let data = _Im_NetworkSession | where TimeGenerated > ago(LookbackHours * 1h) | where DstPortNumber == TargetPort | where NetworkProtocol == TargetProtocol | summarize SessionCount=count(), DistinctDstIPs=dcount(DstIpAddr) by DstGeoCountry, DstGeoRegion | where isnotempty(DstGeoCountry) | sort by SessionCount desc | take 20; data | serialize | extend _n=row_number() | extend _r=strcat('<tr><td>',_n,'</td><td>',DstGeoCountry,'</td><td>',DstGeoRegion,'</td><td>',SessionCount,'</td><td>',DistinctDstIPs,'</td></tr>') | summarize _b=strcat_array(make_list(_r),'') | project HTML=iff(isempty(_b),'<p><i>No GeoIP data available</i></p>',strcat('<table border=\"1\" cellpadding=\"4\" cellspacing=\"0\"><tr><th>#</th><th>Country</th><th>Region</th><th>Sessions</th><th>Dst IPs</th></tr>',_b,'</table>')), RiskLevel='INFO'"
+                    }
+                  }
+                },
+                "Query_8_Time_Pattern": {
+                  "type": "Http",
+                  "runAfter": { "Set_TargetPort": ["Succeeded"], "Set_TargetProtocol": ["Succeeded"] },
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "[variables('laApiBaseUri')]",
+                    "headers": { "Content-Type": "application/json" },
+                    "authentication": { "type": "ManagedServiceIdentity", "audience": "https://api.loganalytics.io" },
+                    "body": {
+                      "query": "let TargetPort = @{variables('TargetPort')}; let TargetProtocol = '@{variables('TargetProtocol')}'; let LookbackHours = @{variables('LookbackHours')}; _Im_NetworkSession | where TimeGenerated > ago(LookbackHours * 1h) | where DstPortNumber == TargetPort | where NetworkProtocol == TargetProtocol | summarize SessionCount=count(), BusinessHoursSessions=countif(hourofday(TimeGenerated+9h) between(9 .. 17)), OffHoursSessions=countif(hourofday(TimeGenerated+9h) !between(9 .. 17)) | extend BizPct=iff(SessionCount>0,round(todouble(BusinessHoursSessions)/SessionCount*100,1),0.0), OffPct=iff(SessionCount>0,round(todouble(OffHoursSessions)/SessionCount*100,1),0.0) | project HTML=iff(SessionCount>0, strcat('<table border=\"1\" cellpadding=\"6\" cellspacing=\"0\"><tr><th>Metric</th><th>Value</th><th>Assessment</th></tr>','<tr><td>Total Sessions</td><td>',SessionCount,'</td><td>-</td></tr>','<tr><td>Business Hours (09-18 JST)</td><td>',BusinessHoursSessions,' (',BizPct,'%)</td><td>',iff(BizPct>=60,'Normal','[CHECK]'),'</td></tr>','<tr><td>Off-Hours</td><td>',OffHoursSessions,' (',OffPct,'%)</td><td>',iff(OffPct>60,'<b>[HIGH OFF-HOURS]</b>',iff(OffPct>40,'[ELEVATED]','Normal')),'</td></tr>','</table>'), '<p><i>No time pattern data found.</i></p>'), RiskLevel=iff(SessionCount>0,iff(OffPct>60,'HIGH',iff(OffPct>40,'MEDIUM','LOW')),'NONE')"
+                    }
+                  }
+                },
+                "Query_9_Top_Talkers": {
+                  "type": "Http",
+                  "runAfter": { "Set_TargetPort": ["Succeeded"], "Set_TargetProtocol": ["Succeeded"] },
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "[variables('laApiBaseUri')]",
+                    "headers": { "Content-Type": "application/json" },
+                    "authentication": { "type": "ManagedServiceIdentity", "audience": "https://api.loganalytics.io" },
+                    "body": {
+                      "query": "let TargetPort = @{variables('TargetPort')}; let TargetProtocol = '@{variables('TargetProtocol')}'; let LookbackHours = @{variables('LookbackHours')}; let data = _Im_NetworkSession | where TimeGenerated > ago(LookbackHours * 1h) | where DstPortNumber == TargetPort | where NetworkProtocol == TargetProtocol | summarize SessionCount=count() by SrcIpAddr, SrcHostname, DstIpAddr, DstHostname | sort by SessionCount desc | take 10; data | serialize | extend _n=row_number() | extend _r=strcat('<tr><td>',_n,'</td><td>',SrcIpAddr,'</td><td>',SrcHostname,'</td><td>',DstIpAddr,'</td><td>',DstHostname,'</td><td>',SessionCount,'</td></tr>') | summarize _b=strcat_array(make_list(_r),'') | project HTML=iff(isempty(_b),'<p><i>No top talker data</i></p>',strcat('<table border=\"1\" cellpadding=\"4\" cellspacing=\"0\"><tr><th>#</th><th>Src IP</th><th>Src Host</th><th>Dst IP</th><th>Dst Host</th><th>Sessions</th></tr>',_b,'</table>')), RiskLevel='INFO'"
+                    }
+                  }
+                },
+                "Query_10_Alert_History": {
+                  "type": "Http",
+                  "runAfter": { "Set_TargetPort": ["Succeeded"], "Set_TargetProtocol": ["Succeeded"] },
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "[variables('laApiBaseUri')]",
+                    "headers": { "Content-Type": "application/json" },
+                    "authentication": { "type": "ManagedServiceIdentity", "audience": "https://api.loganalytics.io" },
+                    "body": {
+                      "query": "let TargetPort = '@{variables('TargetPort')}'; let data = SecurityAlert | where TimeGenerated > ago(30d) | where AlertName has 'port' or AlertName has 'network' or AlertName has 'anomaly' or Description has TargetPort | project TimeGenerated, AlertName, AlertSeverity, CompromisedEntity, Status | sort by TimeGenerated desc | take 20; let has_high=toscalar(data | where AlertSeverity=='High' | count)>0; data | serialize | extend _n=row_number() | extend _sev_bg=case(AlertSeverity=='High',' bgcolor=\"#FFCCCC\"',AlertSeverity=='Medium',' bgcolor=\"#FFFFCC\"','') | extend _r=strcat('<tr',_sev_bg,'><td>',_n,'</td><td>',format_datetime(TimeGenerated,'MM/dd HH:mm'),'</td><td>',AlertName,'</td><td><b>',AlertSeverity,'</b></td><td>',CompromisedEntity,'</td><td>',Status,'</td></tr>') | summarize _b=strcat_array(make_list(_r),'') | project HTML=iff(isempty(_b),'<p><i>No past alerts for this port - positive indicator</i></p>',strcat('<table border=\"1\" cellpadding=\"4\" cellspacing=\"0\"><tr><th>#</th><th>Time</th><th>Alert</th><th>Severity</th><th>Entity</th><th>Status</th></tr>',_b,'</table>')), RiskLevel=iff(has_high,'HIGH','LOW')"
+                    }
+                  }
+                },
+                "Build_Comment": {
+                  "type": "Compose",
+                  "runAfter": {
+                    "Query_1_Traffic_Overview": ["Succeeded", "Failed"],
+                    "Query_2_User_Identification": ["Succeeded", "Failed"],
+                    "Query_3_Device_Identification": ["Succeeded", "Failed"],
+                    "Query_4_Trend_Analysis": ["Succeeded", "Failed"],
+                    "Query_5_Related_Alerts": ["Succeeded", "Failed"],
+                    "Query_6_TI_Match": ["Succeeded", "Failed"],
+                    "Query_7_GeoIP": ["Succeeded", "Failed"],
+                    "Query_8_Time_Pattern": ["Succeeded", "Failed"],
+                    "Query_9_Top_Talkers": ["Succeeded", "Failed"],
+                    "Query_10_Alert_History": ["Succeeded", "Failed"]
+                  },
+                  "inputs": "<h2>Port Misuse Deep-Dive Analysis</h2><p><b>Target Port:</b> @{variables('TargetPort')} / <b>Protocol:</b> @{variables('TargetProtocol')} / <b>Lookback:</b> @{variables('LookbackHours')}h</p><hr/><h3>Risk Summary</h3><table border=\"1\" cellpadding=\"4\" cellspacing=\"0\"><tr><th>Category</th><th>Risk Level</th></tr><tr><td>Traffic Volume</td><td>@{coalesce(body('Query_1_Traffic_Overview')?['tables']?[0]?['rows']?[0]?[1], 'N/A')}</td></tr><tr><td>Threat Intelligence</td><td>@{coalesce(body('Query_6_TI_Match')?['tables']?[0]?['rows']?[0]?[1], 'N/A')}</td></tr><tr><td>Related Alerts</td><td>@{coalesce(body('Query_5_Related_Alerts')?['tables']?[0]?['rows']?[0]?[1], 'N/A')}</td></tr><tr><td>Time Pattern</td><td>@{coalesce(body('Query_8_Time_Pattern')?['tables']?[0]?['rows']?[0]?[1], 'N/A')}</td></tr><tr><td>Trend Anomaly</td><td>@{coalesce(body('Query_4_Trend_Analysis')?['tables']?[0]?['rows']?[0]?[1], 'N/A')}</td></tr><tr><td>Alert History</td><td>@{coalesce(body('Query_10_Alert_History')?['tables']?[0]?['rows']?[0]?[1], 'N/A')}</td></tr></table><hr/><h3>1. Traffic Overview</h3><p><i>対象ポートの通信量・許可/拒否比率・方向性を確認し、異常なボリュームや拒否率を評価します。</i></p>@{if(equals(outputs('Query_1_Traffic_Overview')['statusCode'], 200), coalesce(body('Query_1_Traffic_Overview')?['tables']?[0]?['rows']?[0]?[0], '<p><i>No data</i></p>'), '<p><b>Query failed</b></p>')}<h3>2. User Identification (Top 10)</h3><p><i>対象ポートを使用している上位ユーザーを特定し、不審なアカウントや想定外の利用者がいないか確認します。</i></p>@{if(equals(outputs('Query_2_User_Identification')['statusCode'], 200), coalesce(body('Query_2_User_Identification')?['tables']?[0]?['rows']?[0]?[0], '<p><i>No data</i></p>'), '<p><b>Query failed</b></p>')}<h3>3. Device Identification (Top 10)</h3><p><i>対象ポートの通信元デバイスを特定し、未知のホストや外部IPからのアクセスがないか確認します。</i></p>@{if(equals(outputs('Query_3_Device_Identification')['statusCode'], 200), coalesce(body('Query_3_Device_Identification')?['tables']?[0]?['rows']?[0]?[0], '<p><i>No data</i></p>'), '<p><b>Query failed</b></p>')}<h3>4. 14-Day Trend Analysis</h3><p><i>過去14日間の日次トラフィック推移を表示し、平均の3倍を超える異常スパイクを検出します。</i></p>@{if(equals(outputs('Query_4_Trend_Analysis')['statusCode'], 200), coalesce(body('Query_4_Trend_Analysis')?['tables']?[0]?['rows']?[0]?[0], '<p><i>No data</i></p>'), '<p><b>Query failed</b></p>')}<h3>5. Related Security Alerts</h3><p><i>インシデント関連エンティティに紐づくセキュリティアラートを一覧し、攻撃の相関関係を確認します。</i></p>@{if(equals(outputs('Query_5_Related_Alerts')['statusCode'], 200), coalesce(body('Query_5_Related_Alerts')?['tables']?[0]?['rows']?[0]?[0], '<p><i>No data</i></p>'), '<p><b>Query failed</b></p>')}<h3>6. Threat Intelligence Match</h3><p><i>通信先IPを脅威インテリジェンスフィードと照合し、既知のC2・マルウェア・スキャナとの通信を検出します。</i></p>@{if(equals(outputs('Query_6_TI_Match')['statusCode'], 200), coalesce(body('Query_6_TI_Match')?['tables']?[0]?['rows']?[0]?[0], '<p><i>No data</i></p>'), '<p><b>Query failed</b></p>')}<h3>7. Destination GeoIP</h3><p><i>通信先の地理的分布を確認し、通常と異なる国・地域への通信がないか評価します。</i></p>@{if(equals(outputs('Query_7_GeoIP')['statusCode'], 200), coalesce(body('Query_7_GeoIP')?['tables']?[0]?['rows']?[0]?[0], '<p><i>No data</i></p>'), '<p><b>Query failed</b></p>')}<h3>8. Time Pattern (Business vs Off-Hours)</h3><p><i>業務時間帯と時間外の通信比率を分析し、深夜・休日に集中する不審な通信パターンを検出します。</i></p>@{if(equals(outputs('Query_8_Time_Pattern')['statusCode'], 200), coalesce(body('Query_8_Time_Pattern')?['tables']?[0]?['rows']?[0]?[0], '<p><i>No data</i></p>'), '<p><b>Query failed</b></p>')}<h3>9. Top Talkers (Top 10 pairs)</h3><p><i>最も通信量の多い送信元-宛先ペアを特定し、異常な大量通信やラテラルムーブメントの兆候を確認します。</i></p>@{if(equals(outputs('Query_9_Top_Talkers')['statusCode'], 200), coalesce(body('Query_9_Top_Talkers')?['tables']?[0]?['rows']?[0]?[0], '<p><i>No data</i></p>'), '<p><b>Query failed</b></p>')}<h3>10. Past Alert History (30d)</h3><p><i>過去30日間のポート関連アラート履歴を表示し、繰り返し発生するパターンやエスカレーションの傾向を把握します。</i></p>@{if(equals(outputs('Query_10_Alert_History')['statusCode'], 200), coalesce(body('Query_10_Alert_History')?['tables']?[0]?['rows']?[0]?[0], '<p><i>No data</i></p>'), '<p><b>Query failed</b></p>')}<hr/><p><i>Auto-generated by LA-PortMisuse-DeepDive | Port @{variables('TargetPort')}/@{variables('TargetProtocol')}</i></p>"
+                },
+                "Add_Comment_to_Incident": {
+                  "type": "ApiConnection",
+                  "runAfter": { "Build_Comment": ["Succeeded"] },
+                  "inputs": {
+                    "host": { "connection": { "name": "@parameters('$connections')['azuresentinel']['connectionId']" } },
+                    "method": "post",
+                    "path": "/Incidents/Comment",
+                    "body": {
+                      "incidentArmId": "@triggerBody()?['object']?['id']",
+                      "message": "<p>@{outputs('Build_Comment')}</p>"
+                    }
+                  }
+                }
+              },
+              "else": {
+                "actions": {
+                  "Not_PortMisuse_Terminate": {
+                    "type": "Terminate",
+                    "inputs": { "runStatus": "Cancelled" }
+                  }
+                }
+              }
+            }
+          },
+          "outputs": {}
+        },
+        "parameters": {
+          "$connections": {
+            "value": {
+              "azuresentinel": {
+                "connectionId": "[variables('sentinelConnectionId')]",
+                "connectionName": "[variables('sentinelConnectionName')]",
+                "id": "[variables('sentinelConnectionApiId')]",
+                "connectionProperties": {
+                  "authentication": { "type": "ManagedServiceIdentity" }
+                }
+              }
+            }
+          },
+          "WorkspaceId": { "value": "[parameters('workspaceId')]" },
+          "WorkspaceResourceId": { "value": "[parameters('workspaceResourceId')]" }
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "logicAppResourceId": {
+      "type": "string",
+      "value": "[resourceId('Microsoft.Logic/workflows', parameters('logicAppName'))]"
+    },
+    "logicAppPrincipalId": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Logic/workflows', parameters('logicAppName')), '2019-05-01', 'Full').identity.principalId]"
+    }
+  }
+}
