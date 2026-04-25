@@ -1,8 +1,8 @@
-# Sentinel Port Misuse Deep-Dive — Logic App
+﻿# Sentinel Port Misuse Deep-Dive — Logic App
 
-Microsoft Sentinel Playbook that automatically enriches port misuse incidents with 10 parallel KQL deep-dive analyses, posting a structured HTML comment directly on the incident.
+Microsoft Sentinel Playbook（ロジックアプリ）です。ポート不正利用インシデントに対して 10 本の KQL クエリを並列実行し、構造化された HTML レポートをインシデントコメントとして自動投稿します。
 
-## 目的 (Purpose)
+## 目的
 
 Microsoft Sentinel の組み込み分析ルール **「Detect port misuse by anomaly based detection (ASIM Network Session schema)」** は、ポート別トラフィックの統計的異常を検知しますが、**生成されるアラート・インシデントの情報量が極めて限定的**です。
 
@@ -28,50 +28,50 @@ SOC アナリストはインシデントを受け取った後、手動で複数�
 | **調査結果がアナリスト個人の手元に留まり、チームで共有されない** | 全結果を **インシデントコメントに HTML レポートとして自動投稿** — チーム全員が閲覧可能 |
 | **調査に 15〜30 分かかる** | **10 クエリを並列実行し、数十秒で完了** |
 
-## Overview
+## 概要
 
-When triggered by an automation rule, this Logic App:
+Automation Rule からトリガーされると、本 Logic App は以下を実行します:
 
-1. Extracts **port number** and **protocol** from the incident's alert Custom Details
-2. Executes **10 parallel KQL queries** against Log Analytics (via Managed Identity)
-3. Generates a **structured HTML report** with per-category risk assessment
-4. Posts the report as an **incident comment** in Microsoft Sentinel
+1. インシデントのアラート Custom Details から **ポート番号** と **プロトコル** を抽出
+2. Log Analytics に対して **10 本の KQL クエリを並列実行**（Managed Identity 経由）
+3. カテゴリ別リスク評価を含む **構造化 HTML レポート** を生成
+4. レポートを **インシデントコメント** として Microsoft Sentinel に投稿
 
-### 10 Analysis Queries
+### 10 本の分析クエリ
 
-| # | Query | Purpose |
+| # | クエリ | 分析内容 |
 |---|---|---|
-| 1 | Traffic Overview | Volume, allow/deny ratio, direction analysis |
-| 2 | User Identification | Top 10 users by session count |
-| 3 | Device Identification | Top 10 source devices |
-| 4 | 14-Day Trend | Daily traffic with anomaly spike detection |
-| 5 | Related Alerts | Entity correlation with SecurityAlert |
-| 6 | Threat Intelligence | IP matching against TI indicators |
-| 7 | GeoIP | Destination country/region distribution |
-| 8 | Time Pattern | Business hours vs off-hours ratio (JST) |
-| 9 | Top Talkers | Top 10 source-destination pairs |
-| 10 | Alert History | 30-day port-related alert history |
+| 1 | Traffic Overview | 通信量、許可/拒否比率、方向分析 |
+| 2 | User Identification | セッション数上位 10 ユーザーの特定 |
+| 3 | Device Identification | 送信元デバイス上位 10 台の特定 |
+| 4 | 14-Day Trend | 過去 14 日間の日次トラフィック推移と異常スパイク検出 |
+| 5 | Related Alerts | SecurityAlert テーブルとのエンティティ相関 |
+| 6 | Threat Intelligence | TI インジケーターとの IP マッチング |
+| 7 | GeoIP | 通信先の国・地域別分布 |
+| 8 | Time Pattern | 業務時間 vs 時間外の比率（JST） |
+| 9 | Top Talkers | 送信元-宛先ペア上位 10 組 |
+| 10 | Alert History | 過去 30 日間のポート関連アラート履歴 |
 
-The incident comment includes a **Risk Summary** table with per-category risk levels (HIGH / MEDIUM / LOW / NONE) for instant triage.
+インシデントコメントには **Risk Summary テーブル**（HIGH / MEDIUM / LOW / NONE のカテゴリ別リスクレベル）が含まれ、即座にトリアージに活用できます。
 
-## Prerequisites
+## 前提条件
 
-- **Microsoft Sentinel** enabled on a Log Analytics workspace
-- **ASIM Network Session parsers** installed
-  - Install via Content Hub → search **"Network Session Essentials"**
-  - Must have `_Im_NetworkSession` function available
-- **Azure CLI** installed and authenticated
-- **Contributor** or **Owner** role on the target resource group
+- Log Analytics ワークスペース上で **Microsoft Sentinel** が有効であること
+- **ASIM Network Session パーサー** がインストール済みであること
+  - Content Hub → **「Network Session Essentials」** を検索してインストール
+  - `_Im_NetworkSession` 関数が利用可能であること
+- **Azure CLI** がインストール・認証済みであること
+- 対象リソースグループに対する **Contributor** または **Owner** ロール
 
-### Supported Data Sources (at least one required)
+### 対応データソース（1 つ以上必要）
 
-| Source | Table | Notes |
+| ソース | テーブル | 備考 |
 |---|---|---|
-| Microsoft Defender for Endpoint | `DeviceNetworkEvents` | Primary recommended source |
-| Azure Firewall | `AzureDiagnostics` | Via ASIM parser |
-| Palo Alto / Fortinet / etc. | Various | Via ASIM parser |
+| Microsoft Defender for Endpoint | `DeviceNetworkEvents` | 推奨データソース |
+| Azure Firewall | `AzureDiagnostics` | ASIM パーサー経由 |
+| Palo Alto / Fortinet 等 | 各種 | ASIM パーサー経由 |
 
-## Quick Start
+## クイックスタート
 
 ```powershell
 git clone https://github.com/thyme87l-star/sentinel-port-misuse-logicapp.git
@@ -83,48 +83,48 @@ cd sentinel-port-misuse-logicapp
     -WorkspaceName "your-sentinel-workspace"
 ```
 
-### What Gets Deployed
+### デプロイされるリソース
 
-| Resource | Type | Purpose |
+| リソース | 種類 | 用途 |
 |---|---|---|
-| `LA-PortMisuse-DeepDive` | Logic App (Consumption) | 10-query deep-dive + HTML comment |
-| API Connection | `azuresentinel` | Sentinel connector (Managed Identity) |
-| RBAC | Log Analytics Reader | For KQL queries via `api.loganalytics.io` |
-| RBAC | Sentinel Responder | For posting incident comments |
+| `LA-PortMisuse-DeepDive` | Logic App (Consumption) | 10 クエリ深掘り分析 + HTML コメント投稿 |
+| API Connection | `azuresentinel` | Sentinel コネクタ（Managed Identity） |
+| RBAC | Log Analytics Reader | `api.loganalytics.io` 経由の KQL クエリ実行用 |
+| RBAC | Sentinel Responder | インシデントコメント投稿用 |
 
-### What You Need to Configure After Deployment
+### デプロイ後に必要な設定
 
-This repository deploys **only the Logic App (Playbook)**. You need to connect it to your incident pipeline:
+本リポジトリは **Logic App（Playbook）のみ** をデプロイします。インシデントパイプラインとの接続は別途設定が必要です:
 
-#### Option A: Create a New Automation Rule
+#### 方法 A: Automation Rule を新規作成
 
-In Sentinel portal:
-1. Go to **Automation → Create → Automation rule**
-2. Trigger: **When incident is created**
-3. Condition: Analytic rule name contains your target rule (e.g., "Port Misuse")
-4. Action: **Run playbook** → `LA-PortMisuse-DeepDive`
+Sentinel ポータルで:
+1. **Automation → 作成 → Automation rule** を選択
+2. トリガー: **When incident is created**
+3. 条件: 分析ルール名に対象ルール名を含む（例: "Port Misuse"）
+4. アクション: **Run playbook** → `LA-PortMisuse-DeepDive`
 
-#### Option B: Add to Existing Automation Rule
+#### 方法 B: 既存の Automation Rule に追加
 
-1. Go to **Automation → select existing rule → Edit**
-2. Add action: **Run playbook** → `LA-PortMisuse-DeepDive`
+1. **Automation → 既存ルールを選択 → 編集**
+2. アクションを追加: **Run playbook** → `LA-PortMisuse-DeepDive`
 
-### Alert Custom Details Requirement
+### Alert Custom Details の要件
 
-The Logic App expects the triggering analytics rule to include these **Custom Details**:
+本 Logic App は、トリガーとなる分析ルールに以下の **Custom Details** が含まれていることを前提としています:
 
-| Key | Description | Example |
+| キー | 説明 | 例 |
 |---|---|---|
-| `DstPortNumber` | Target port number | `445`, `3389` |
-| `NetworkProtocols` | Protocol | `TCP`, `UDP` |
+| `DstPortNumber` | 対象ポート番号 | `445`, `3389` |
+| `NetworkProtocols` | プロトコル | `TCP`, `UDP` |
 
-If these Custom Details are not present, the Logic App will use defaults (Port 0 / TCP).
+Custom Details が存在しない場合、Logic App はデフォルト値（Port 0 / TCP）を使用します。
 
-## Manual Deployment
+## 手動デプロイ
 
-If you prefer step-by-step deployment without the script:
+スクリプトを使わずに手動でデプロイする場合:
 
-### 1. Deploy Logic App
+### 1. Logic App のデプロイ
 
 ```powershell
 az deployment group create `
@@ -134,7 +134,7 @@ az deployment group create `
                  workspaceResourceId="/subscriptions/.../workspaces/YourWS"
 ```
 
-### 2. Assign RBAC
+### 2. RBAC の割り当て
 
 ```powershell
 $principalId = (az logic workflow show -g "YourRG" -n "LA-PortMisuse-DeepDive" `
@@ -153,83 +153,83 @@ az role assignment create --assignee-object-id $principalId `
     --role "Microsoft Sentinel Responder" --scope $wsId
 ```
 
-### 3. Authorize API Connection
+### 3. API Connection の承認
 
-In Azure Portal:
-1. Open Resource Group → find `azuresentinel-LA-PortMisuse-DeepDive`
-2. Click **Edit API connection** → **Authorize** → **Save**
+Azure Portal で:
+1. リソースグループを開く → `azuresentinel-LA-PortMisuse-DeepDive` を選択
+2. **Edit API connection** → **Authorize** → **Save** をクリック
 
-Or use Managed Identity (auto-configured by `deploy.ps1`).
+または Managed Identity を使用（`deploy.ps1` で自動設定済み）。
 
-## Architecture
+## アーキテクチャ
 
 ```
 ┌──────────────────────────────┐
-│ Your Analytics Rule          │
-│ (any rule with Custom Details│
-│  DstPortNumber + Protocol)   │
+│ 分析ルール                    │
+│ (Custom Details に             │
+│  DstPortNumber + Protocol)    │
 └──────────────┬───────────────┘
-               │ Incident Created
+               │ インシデント作成
                v
 ┌──────────────────────────────┐
 │ Automation Rule              │
-│ (customer-configured)        │
+│ (利用者が設定)                │
 │                              │
-│ Trigger: Incident Created    │
-│ Action: Run Playbook         │
+│ トリガー: インシデント作成     │
+│ アクション: Playbook 実行     │
 └──────────────┬───────────────┘
                │
                v
 ┌──────────────────────────────────────────────┐
-│ LA-PortMisuse-DeepDive (this Logic App)      │
+│ LA-PortMisuse-DeepDive (本 Logic App)        │
 │                                              │
-│ 1. Extract TargetPort + Protocol             │
-│ 2. Run 10 parallel KQL queries               │
+│ 1. TargetPort + Protocol を抽出              │
+│ 2. 10 本の KQL クエリを並列実行               │
 │    → api.loganalytics.io (Managed Identity)  │
-│ 3. Build HTML report with Risk Summary       │
-│ 4. Post comment to Sentinel incident         │
+│ 3. Risk Summary 付き HTML レポートを生成      │
+│ 4. Sentinel インシデントにコメント投稿         │
 └──────────────────────────────────────────────┘
 ```
 
-## Customization
+## カスタマイズ
 
-### Business Hours Timezone
+### 業務時間タイムゾーン
 
-The Time Pattern query (Q8) uses **JST (UTC+9)** with business hours **09:00-18:00**. To change:
+Time Pattern クエリ（Q8）は **JST（UTC+9）**、業務時間 **09:00-18:00** をデフォルトとしています。変更する場合:
 
-1. Open the Logic App in Azure Portal → **Logic app designer**
-2. Find `Query_8_Time_Pattern`
-3. Modify `hourofday(TimeGenerated+9h)` to your timezone offset
+1. Azure Portal で Logic App を開く → **Logic app designer**
+2. `Query_8_Time_Pattern` を選択
+3. `hourofday(TimeGenerated+9h)` のオフセットを変更
 
-### Lookback Period
+### ルックバック期間
 
-Default lookback is **24 hours**. To change:
+デフォルトのルックバック期間は **24 時間** です。変更する場合:
 
-1. Open the Logic App designer
-2. Find `Initialize_LookbackHours` → change the value
+1. Logic App designer を開く
+2. `Initialize_LookbackHours` の値を変更
 
-### Custom Logic App Name
+### Logic App 名のカスタマイズ
 
 ```powershell
 .\deploy.ps1 -SubscriptionId "xxx" -ResourceGroup "RG" -WorkspaceName "WS" `
     -LogicAppName "My-Custom-Playbook-Name"
 ```
 
-## Troubleshooting
+## トラブルシューティング
 
-| Symptom | Cause | Fix |
+| 症状 | 原因 | 対処法 |
 |---|---|---|
-| No comment on incident | Logic App not triggered | Create/check Automation Rule linking your analytics rule to this playbook |
-| Logic App fails with 403 | RBAC missing | Verify Managed Identity has **Log Analytics Reader** + **Sentinel Responder** on workspace |
-| Logic App auth error | API connection not authorized | Open `azuresentinel-*` API connection → Edit → Authorize → Save |
-| KQL returns empty | ASIM parser not configured | Install "Network Session Essentials" from Content Hub |
-| Custom Details not parsed | Analytics rule missing fields | Ensure your rule includes `DstPortNumber` and `NetworkProtocols` in Custom Details |
+| インシデントにコメントが投稿されない | Logic App がトリガーされていない | 分析ルールと本 Playbook を紐づける Automation Rule を作成・確認する |
+| Logic App が 403 エラーで失敗する | RBAC が不足 | Managed Identity にワークスペーススコープで **Log Analytics Reader** + **Sentinel Responder** が付与されているか確認 |
+| Logic App で認証エラーが発生する | API Connection が未承認 | `azuresentinel-*` API Connection を開く → Edit → Authorize → Save |
+| KQL が空の結果を返す | ASIM パーサーが未構成 | Content Hub から「Network Session Essentials」をインストール |
+| Custom Details がパースされない | 分析ルールのフィールド不足 | 分析ルールの Custom Details に `DstPortNumber` と `NetworkProtocols` が含まれているか確認 |
 
-## Related
+## 関連リソース
 
 - **Anomaly Detection Workbook**: Sentinel Workbook による可視化ダッシュボード（6 パネル対話型ドリルダウン）。本 Logic App と組み合わせて使用することで、リアルタイム通知（Logic App）と対話的分析（Workbook）の両方をカバーできます。
 - **Detect port misuse by anomaly based detection (ASIM)**: Microsoft 提供の組み込み分析ルール。Content Hub「Network Session Essentials」に含まれます。
 
-## License
+## ライセンス
 
 MIT
