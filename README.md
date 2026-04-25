@@ -2,6 +2,32 @@
 
 Microsoft Sentinel Playbook that automatically enriches port misuse incidents with 10 parallel KQL deep-dive analyses, posting a structured HTML comment directly on the incident.
 
+## 目的 (Purpose)
+
+Microsoft Sentinel の組み込み分析ルール **「Detect port misuse by anomaly based detection (ASIM Network Session schema)」** は、ポート別トラフィックの統計的異常を検知しますが、**生成されるアラート・インシデントの情報量が極めて限定的**です。
+
+SOC アナリストはインシデントを受け取った後、手動で複数の KQL クエリを実行して以下を調査する必要があります:
+
+- 異常の原因となったユーザー・デバイスは誰か
+- トラフィックの増減トレンドはどうなっているか
+- 関連するアラートや脅威インテリジェンスとの一致はあるか
+- 通信先の地理的分布に不審な点はないか
+
+**本 Logic App はこの調査プロセスを完全に自動化します。**
+
+## 何が解決するか
+
+| SOC の課題 | 本 Logic App による解決 |
+|---|---|
+| **アラートに Total / Baseline / Score しかなく、誰が原因かわからない** | Q2 (User ID) / Q3 (Device ID) で通信元を自動特定 |
+| **一時的なスパイクか継続的な異常か判別できない** | Q4 (14-Day Trend) で過去2週間のトレンドを自動分析 |
+| **関連アラート（Lateral Movement 等）との相関を手動で確認する必要がある** | Q5 (Related Alerts) で SecurityAlert テーブルと自動相関 |
+| **C2 サーバーなど脅威インテリジェンスとの照合が漏れる** | Q6 (Threat Intelligence) で TI インジケーターと自動マッチ |
+| **通信先の国・地域の確認に別ツールが必要** | Q7 (GeoIP) で国別分布を自動取得 |
+| **業務時間外の異常通信の判定が煩雑** | Q8 (Time Pattern) で業務時間 vs 時間外の比率を自動算出 |
+| **調査結果がアナリスト個人の手元に留まり、チームで共有されない** | 全結果を **インシデントコメントに HTML レポートとして自動投稿** — チーム全員が閲覧可能 |
+| **調査に 15〜30 分かかる** | **10 クエリを並列実行し、数十秒で完了** |
+
 ## Overview
 
 When triggered by an automation rule, this Logic App:
@@ -201,7 +227,8 @@ Default lookback is **24 hours**. To change:
 
 ## Related
 
-- **Full solution** (Analytics Rule + Automation + Watchlist + Workbook + Logic App): [sentinel-port-misuse-deepdive](https://github.com/thyme87l-star/sentinel-port-misuse-deepdive)
+- **Anomaly Detection Workbook**: Sentinel Workbook による可視化ダッシュボード（6 パネル対話型ドリルダウン）。本 Logic App と組み合わせて使用することで、リアルタイム通知（Logic App）と対話的分析（Workbook）の両方をカバーできます。
+- **Detect port misuse by anomaly based detection (ASIM)**: Microsoft 提供の組み込み分析ルール。Content Hub「Network Session Essentials」に含まれます。
 
 ## License
 
